@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>専用道路データ作成（原付2種ナビ）</title>
+<style>
+/* 専用道路データ作成ページ
+   VOICE: 作業用の道具。いま何が起きているかが一目でわかる
+   IDEA: 区画ごとに塗られていく進捗の方眼（地図の区画そのもの）
+   COLOUR: アプリと同じ標識の青、完了は青、失敗は赤、作業中は黄
+   LAYOUT: 説明 → ボタン → 方眼と進捗 → ログ */
+:root{color-scheme:light dark;--bg:light-dark(#fff,#10161f);--ink:light-dark(#101820,#e9eef5);--sub:light-dark(#5a6573,#9aa6b4);--line:light-dark(#dde3ea,#2a3442);--blue:#1d4e9e;--warn:#f2c230;--bad:#c0392b;--cell:light-dark(#eef1f5,#1c2633)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 -apple-system,"Hiragino Sans","Noto Sans JP",sans-serif}
+header{background:var(--blue);color:#fff;padding:18px max(5vw,16px)}
+header h1{margin:0;font-size:22px}header p{margin:4px 0 0;opacity:.9;font-size:14px}
+main{max-width:860px;margin:0 auto;padding:20px max(4vw,16px) 40px}
+.btns{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0}
+button,a.btn{font:inherit;min-height:46px;padding:0 18px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer;display:inline-flex;align-items:center;text-decoration:none}
+button.pri,a.btn{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:700}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,a:focus-visible{outline:3px solid var(--warn);outline-offset:2px}
+#status{font-size:20px;font-weight:800;margin:8px 0 4px}
+#sub{color:var(--sub);font-size:14px}
+.bar{height:12px;background:var(--cell);border-radius:6px;overflow:hidden;margin:10px 0 16px}.bar i{display:block;height:100%;width:0;background:var(--blue);transition:width .3s}
+#grid{display:grid;gap:3px;margin:8px 0}
+#grid span{aspect-ratio:1;border-radius:3px;background:var(--cell)}
+#grid span.ok{background:var(--blue)}#grid span.now{background:var(--warn)}#grid span.ng{background:var(--bad)}
+.legend{font-size:13px;color:var(--sub);display:flex;gap:14px;flex-wrap:wrap}.legend b{display:inline-block;width:12px;height:12px;border-radius:2px;vertical-align:-1px;margin-right:4px}
+#log{background:var(--cell);border-radius:10px;padding:10px 12px;font-size:12px;max-height:220px;overflow-y:auto;white-space:pre-wrap;margin-top:16px}
+ol{padding-left:1.3em}li{margin:4px 0}
+.note{font-size:13px;color:var(--sub)}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header><h1>専用道路データ作成</h1><p>原付2種ナビの赤線用データ（motorroads.json）を、近畿＋東海の範囲で作ります</p></header>
+<main>
+ <ol>
+  <li>「作成開始」を押して、全区画が終わるまで待ちます（数分〜30分ほど）。</li>
+  <li>途中でページを閉じても大丈夫です。もう一度開いて「作成開始」を押すと続きから再開します。</li>
+  <li>完成したら「motorroads.json をダウンロード」を押し、ファイルを GitHub の index.html と同じ場所にアップロードします。</li>
+ </ol>
+ <div class="btns">
+  <button id="start" class="pri">作成開始</button>
+  <button id="stop" disabled>一時停止</button>
+  <a id="dl" class="btn" hidden>motorroads.json をダウンロード</a>
+  <button id="reset">最初からやり直す</button>
+ </div>
+ <div id="status">準備中…</div>
+ <div id="sub"></div>
+ <div class="bar"><i id="bar"></i></div>
+ <div id="grid" aria-label="区画ごとの進み具合"></div>
+ <div class="legend"><span><b style="background:var(--blue)"></b>完了</span><span><b style="background:var(--warn)"></b>取り寄せ中</span><span><b style="background:var(--bad)"></b>失敗（自動で再試行）</span><span><b style="background:var(--cell)"></b>未着手</span></div>
+ <div id="log" aria-live="polite"></div>
+ <p class="note">データ：© OpenStreetMap contributors（ODbL）。Overpass サーバーに負担をかけないよう、区画ごとに間をあけて取り寄せます。AdGuard などのコンテンツブロッカーは、このページではオフにしてください。</p>
+</main>
+<script>
+{
+const AREA=[33.4,134.2,36.6,139.2],STEP=0.5,TOL=0.00008;
+const SERVERS=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://overpass.private.coffee/api/interpreter'];
+const $=id=>document.getElementById(id);
+const cells=[];for(let la=AREA[0];la<AREA[2]-1e-9;la+=STEP)for(let lo=AREA[1];lo<AREA[3]-1e-9;lo+=STEP)
+ cells.push([+la.toFixed(3),+lo.toFixed(3),+Math.min(la+STEP,AREA[2]).toFixed(3),+Math.min(lo+STEP,AREA[3]).toFixed(3)]);
+const cols=Math.round((AREA[3]-AREA[1])/STEP),rows=Math.ceil((AREA[2]-AREA[0])/STEP);
+$('grid').style.gridTemplateColumns=`repeat(${cols},minmax(0,1fr))`;
+// 北が上になるように並べる
+const order=[];for(let r=rows-1;r>=0;r--)for(let c=0;c<cols;c++)order.push(r*cols+c);
+$('grid').innerHTML=order.map(i=>`<span id="c${i}" title="${cells[i].join(', ')}"></span>`).join('');
+const mark=(i,cls)=>{const e=$('c'+i);e.className=cls||''};
+const log=m=>{const l=$('log');l.textContent+=new Date().toLocaleTimeString('ja-JP')+' '+m+'\n';l.scrollTop=l.scrollHeight};
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+
+// ---- 保存（IndexedDB） ----
+let db;
+const dbOpen=()=>new Promise((res,rej)=>{const q=indexedDB.open('g2-motor-builder',1);q.onupgradeneeded=()=>q.result.createObjectStore('cells');q.onsuccess=()=>{db=q.result;res()};q.onerror=()=>rej(q.error)});
+const tx=(mode,fn)=>new Promise((res,rej)=>{const t=db.transaction('cells',mode),s=t.objectStore('cells');const r=fn(s);t.oncomplete=()=>res(r&&r.result);t.onerror=()=>rej(t.error)});
+const getKeys=()=>tx('readonly',s=>s.getAllKeys());
+const getAll=()=>tx('readonly',s=>s.getAll());
+const put=(k,v)=>tx('readwrite',s=>s.put(v,k));
+const clear=()=>tx('readwrite',s=>s.clear());
+
+// ---- 線の簡略化（Douglas-Peucker） ----
+function simplify(p){
+ if(p.length<3)return p;const keep=new Uint8Array(p.length);keep[0]=keep[p.length-1]=1;const st=[[0,p.length-1]];
+ while(st.length){const [a,b]=st.pop(),[y1,x1]=p[a],[y2,x2]=p[b],dx=x2-x1,dy=y2-y1,L2=dx*dx+dy*dy;let best=-1,idx=-1;
+  for(let i=a+1;i<b;i++){const [y,x]=p[i];let d;if(!L2)d=(x-x1)**2+(y-y1)**2;else{const t=Math.max(0,Math.min(1,((x-x1)*dx+(y-y1)*dy)/L2));d=(x-x1-t*dx)**2+(y-y1-t*dy)**2}if(d>best){best=d;idx=i}}
+  if(best>TOL*TOL){keep[idx]=1;st.push([a,idx],[idx,b])}}
+ return p.filter((_,i)=>keep[i]);
+}
+
+// ---- 取り寄せ ----
+let srv=0,running=false;
+async function fetchCell(c){
+ const bb=c.join(',');
+ const q=`[out:json][timeout:90];(way["motorroad"="yes"](${bb});way["highway"~"^(motorway|motorway_link)$"](${bb}););out tags geom;`;
+ let wait=10000;
+ for(let round=0;running;round++){
+  for(let k=0;k<SERVERS.length&&running;k++){
+   const url=SERVERS[(srv+k)%SERVERS.length],host=new URL(url).host;
+   try{
+    const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),120000);
+    const r=await fetch(url,{method:'POST',body:new URLSearchParams({data:q}),signal:ctl.signal});clearTimeout(to);
+    const txt=await r.text();
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    let j;try{j=JSON.parse(txt)}catch(e){throw new Error('データではない応答（サーバーの制限の可能性）')}
+    if(j.remark&&/error/i.test(j.remark))throw new Error(j.remark.slice(0,80));
+    srv=(srv+k)%SERVERS.length;
+    return (j.elements||[]).filter(w=>w.type==='way'&&w.geometry).map(w=>{
+     const pts=simplify(w.geometry.map(g=>[g.lat,g.lon])),flat=[];for(const [y,x] of pts)flat.push(+y.toFixed(5),+x.toFixed(5));
+     return [w.id,(w.tags&&(w.tags.name||w.tags.ref))||'',flat]});
+   }catch(e){log(`  ${host}: 失敗（${e.name==='AbortError'?'時間切れ':e.message}）`)}
+  }
+  if(!running)break;
+  log(`  混雑中のため ${wait/1000} 秒待って再試行します…`);await sleep(wait);wait=Math.min(wait*2,120000);
+ }
+ return null;
+}
+
+async function refresh(){
+ const done=new Set(await getKeys());
+ cells.forEach((_,i)=>mark(i,done.has(i)?'ok':''));
+ const n=done.size;$('bar').style.width=(n/cells.length*100)+'%';
+ return done;
+}
+
+async function run(){
+ running=true;$('start').disabled=true;$('stop').disabled=false;$('reset').disabled=true;$('dl').hidden=true;
+ const done=await refresh();
+ for(let i=0;i<cells.length&&running;i++){
+  if(done.has(i))continue;
+  mark(i,'now');$('status').textContent=`取り寄せ中… ${done.size}/${cells.length} 区画 完了`;$('sub').textContent=`区画 ${i+1}（北緯・東経 ${cells[i][0]}, ${cells[i][1]}）`;
+  log(`[${i+1}/${cells.length}] 取り寄せ中 (${cells[i].join(', ')})`);
+  const ways=await fetchCell(cells[i]);
+  if(ways===null){mark(i,'');break}
+  await put(i,ways);done.add(i);mark(i,'ok');log(`  → ${ways.length} 本`);
+  $('bar').style.width=(done.size/cells.length*100)+'%';
+  await sleep(2000);
+ }
+ running=false;$('start').disabled=false;$('stop').disabled=true;$('reset').disabled=false;
+ if(done.size===cells.length)await finish();
+ else{$('status').textContent=`一時停止中（${done.size}/${cells.length} 区画 完了）`;$('sub').textContent='「作成開始」で続きから再開します'}
+}
+
+let url;
+async function finish(){
+ const all=await getAll(),seen=new Set(),ways=[];let pts=0;
+ for(const cell of all)for(const [id,name,flat] of cell){if(seen.has(id))continue;seen.add(id);ways.push([name,flat]);pts+=flat.length/2}
+ const out={v:1,made:new Date().toLocaleDateString('sv-SE'),area:AREA,source:'© OpenStreetMap contributors (ODbL)',ways};
+ const blob=new Blob([JSON.stringify(out)],{type:'application/json'});
+ if(url)URL.revokeObjectURL(url);url=URL.createObjectURL(blob);
+ const a=$('dl');a.href=url;a.download='motorroads.json';a.hidden=false;
+ $('status').textContent='完成しました';
+ $('sub').textContent=`道路 ${ways.length} 本・点 ${pts} 個・${(blob.size/1048576).toFixed(1)} MB`;
+ log(`完成：道路 ${ways.length} 本・${(blob.size/1048576).toFixed(1)} MB`);
+}
+
+$('start').addEventListener('click',run);
+$('stop').addEventListener('click',()=>{running=false;$('stop').disabled=true;log('一時停止を受け付けました（取り寄せ中の区画が終わり次第止まります）')});
+$('reset').addEventListener('click',async()=>{if(running)return;await clear();await refresh();$('dl').hidden=true;$('log').textContent='';$('status').textContent='未着手';$('sub').textContent='「作成開始」を押してください'});
+
+(async()=>{
+ try{await dbOpen()}catch(e){$('status').textContent='このブラウザでは保存機能が使えません';$('sub').textContent='プライベートブラウズをオフにして開き直してください';$('start').disabled=true;return}
+ const done=await refresh();
+ if(done.size===cells.length)await finish();
+ else{$('status').textContent=done.size?`途中まで完了（${done.size}/${cells.length} 区画）`:'未着手';$('sub').textContent='「作成開始」を押してください'}
+})();
+}
+</script>
+</body>
+</html>
